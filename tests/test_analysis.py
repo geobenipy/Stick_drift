@@ -78,3 +78,50 @@ def test_short_recording_raises():
     rec = record(backend, duration=0.001, rate=1.0)
     with pytest.raises(ValueError):
         analyze(rec)
+
+
+# --- long-run trend analysis ------------------------------------------------
+
+from stickdrift import DriftThresholds as _T  # noqa: E402
+from stickdrift import analyze_trend, record_monitor  # noqa: E402
+from stickdrift.analysis import _window_edges  # noqa: E402
+
+
+def test_window_edges_partition():
+    times = [i * 0.5 for i in range(20)]  # 0.0 .. 9.5 s
+    windows = _window_edges(times, window_seconds=2.0)
+    assert len(windows) == 5           # 0-2, 2-4, 4-6, 6-8, 8-10
+    covered = [i for w in windows for i in w]
+    assert covered == list(range(20))  # every sample assigned exactly once
+
+
+def test_developing_drift_is_flagged():
+    # 0.06 units/minute of creep -> comfortably past the 0.03 fail limit, so
+    # the verdict is stable against sampling jitter and noise.
+    backend = SyntheticBackend(
+        num_axes=2,
+        creep=[0.06 / 60.0, 0.0],
+        noise=0.0005,
+        seed=3,
+    )
+    rec = record_monitor(backend, duration=2.0, rate=200.0, window_seconds=0.4)
+    report = analyze_trend(rec, window_seconds=0.4)
+    assert report.axes[0].status is Status.FAIL
+    assert report.axes[0].drift_rate == pytest.approx(0.06, abs=0.012)
+    assert report.axes[1].status is Status.OK
+
+
+def test_stable_controller_has_no_trend():
+    # Low noise so the short test window does not extrapolate jitter into a
+    # spurious drift rate - the effect real monitor runs avoid with minutes.
+    backend = SyntheticBackend(num_axes=2, noise=0.0002, seed=4)
+    rec = record_monitor(backend, duration=1.5, rate=200.0, window_seconds=0.3)
+    report = analyze_trend(rec, window_seconds=0.3)
+    assert report.status is Status.OK
+
+
+def test_trend_needs_two_windows():
+    backend = SyntheticBackend(num_axes=2)
+    rec = record_monitor(backend, duration=0.5, rate=100.0, window_seconds=10.0)
+    with pytest.raises(ValueError):
+        analyze_trend(rec, window_seconds=10.0)

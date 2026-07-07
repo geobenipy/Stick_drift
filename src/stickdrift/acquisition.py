@@ -13,7 +13,6 @@ real hardware (:class:`PygameBackend`) or a reproducible simulator
 
 from __future__ import annotations
 
-import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -242,6 +241,61 @@ def record(
         rec.samples.append(values)
         if on_progress is not None:
             on_progress((i + 1) / n_target)
+        next_tick += interval
+
+    return rec
+
+
+def record_monitor(
+    backend: Backend,
+    duration: float,
+    rate: float = 100.0,
+    window_seconds: float = 15.0,
+    on_window=None,
+) -> Recording:
+    """Sample continuously and fire ``on_window`` at each window boundary.
+
+    Same sampling loop as :func:`record`, but keeps one uninterrupted timeline
+    and calls ``on_window(window_index, recording)`` every ``window_seconds``
+    so a caller can show a live view of how the drift is developing. The full
+    :class:`Recording` is returned for the final analysis.
+    """
+
+    if duration <= 0:
+        raise ValueError("duration must be positive")
+    if rate <= 0:
+        raise ValueError("rate must be positive")
+    if window_seconds <= 0:
+        raise ValueError("window_seconds must be positive")
+
+    rec = Recording(info=backend.info)
+    interval = 1.0 / rate
+    start = time.perf_counter()
+    next_tick = start
+    n_target = max(1, int(round(duration * rate)))
+    next_edge = window_seconds
+    window_index = 0
+
+    for _ in range(n_target):
+        now = time.perf_counter()
+        if now < next_tick:
+            time.sleep(next_tick - now)
+        stamp = time.perf_counter()
+        try:
+            values = backend.read()
+        except Exception as exc:  # pragma: no cover - hardware dependent
+            raise ControllerError(f"Lost contact with the controller: {exc}") from exc
+
+        elapsed = stamp - start
+        rec.times.append(elapsed)
+        rec.samples.append(values)
+
+        if elapsed >= next_edge:
+            window_index += 1
+            if on_window is not None:
+                on_window(window_index, rec)
+            while elapsed >= next_edge:
+                next_edge += window_seconds
         next_tick += interval
 
     return rec

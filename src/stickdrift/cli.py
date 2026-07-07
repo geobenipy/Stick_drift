@@ -13,9 +13,15 @@ from .acquisition import (
     PygameBackend,
     SyntheticBackend,
     record,
+    record_monitor,
 )
-from .analysis import DriftThresholds, Status, analyze
-from .report import render_json, render_text
+from .analysis import DriftThresholds, Status, analyze, analyze_trend
+from .report import (
+    render_json,
+    render_text,
+    render_trend_json,
+    render_trend_text,
+)
 
 _EXIT = {Status.OK: 0, Status.WARN: 1, Status.FAIL: 2}
 
@@ -42,13 +48,18 @@ def _build_thresholds(args: argparse.Namespace) -> DriftThresholds:
             token = token.strip()
             if token:
                 non_centering.add(int(token))
+    defaults = DriftThresholds()
+    # Each sub-command only exposes the thresholds it uses; fall back to the
+    # dataclass defaults for the rest.
     return DriftThresholds(
-        offset_warn=args.offset_warn,
-        offset_fail=args.offset_fail,
-        noise_warn=args.noise_warn,
-        noise_fail=args.noise_fail,
-        creep_warn=args.creep_warn,
-        creep_fail=args.creep_fail,
+        offset_warn=getattr(args, "offset_warn", defaults.offset_warn),
+        offset_fail=getattr(args, "offset_fail", defaults.offset_fail),
+        noise_warn=getattr(args, "noise_warn", defaults.noise_warn),
+        noise_fail=getattr(args, "noise_fail", defaults.noise_fail),
+        creep_warn=getattr(args, "creep_warn", defaults.creep_warn),
+        creep_fail=getattr(args, "creep_fail", defaults.creep_fail),
+        drift_rate_warn=getattr(args, "drift_rate_warn", defaults.drift_rate_warn),
+        drift_rate_fail=getattr(args, "drift_rate_fail", defaults.drift_rate_fail),
         non_centering=non_centering,
     )
 
@@ -140,6 +151,101 @@ def cmd_test(args: argparse.Namespace) -> int:
     return _EXIT[report.status]
 
 
+def cmd_monitor(args: argparse.Namespace) -> int:
+    thresholds = _build_thresholds(args)
+
+    try:
+        if args.demo:
+            # A gimbal that warms up: roll creeps ~0.03/min, yaw stays put.
+            non_centering = {2}
+            backend = SyntheticBackend(
+                num_axes=4,
+                offsets=[0.005, 0.0, -1.0, 0.0],
+                creep=[0.03 / 60.0, 0.0, 0.0, 0.0],  # units per second
+                noise=0.004,
+                seed=args.seed,
+            )
+            thresholds = DriftThresholds(
+                drift_rate_warn=thresholds.drift_rate_warn,
+                drift_rate_fail=thresholds.drift_rate_fail,
+                non_centering=non_centering,
+            )
+        else:
+            backend = PygameBackend(index=args.index)
+    except ControllerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    labels = None
+    if args.labels:
+        labels = [s.strip() for s in args.labels.split(",")]
+
+    print(f"Controller: {backend.info.summary()}")
+    print(
+        f"Monitoring for {args.duration:.0f} s in {args.window:.0f} s windows. "
+        "Leave the sticks untouched."
+    )
+    if not args.demo:
+        print("Tip: let the transmitter run 2-3 min first so it reaches its "
+              "working temperature.\n")
+
+    def on_window(idx, rec):
+        if args.quiet:
+            return
+        # Show the latest resting value per axis as each window closes.
+        n_axes = rec.info.num_axes
+        tail = min(len(rec.times), int(args.window * rec.rate) or len(rec.times))
+        recent = rec.samples[-tail:]
+        means = [
+            sum(row[a] for row in recent) / len(recent) for a in range(n_axes)
+        ]
+        cells = " ".join(f"a{a}:{means[a]:+.4f}" for a in range(n_axes))
+        elapsed = rec.times[-1]
+        print(f"  [{elapsed:5.0f}s] window {idx:>2}  {cells}")
+
+    try:
+        recording = record_monitor(
+            backend,
+            duration=args.duration,
+            rate=args.rate,
+            window_seconds=args.window,
+            on_window=on_window,
+        )
+    except ControllerError as exc:
+        print(f"\nerror: {exc}", file=sys.stderr)
+        return 3
+    finally:
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+
+    try:
+        report = analyze_trend(
+            recording, window_seconds=args.window,
+            thresholds=thresholds, labels=labels,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    print()
+    if args.json:
+        output = render_trend_json(report)
+    else:
+        output = render_trend_text(
+            report, colour=not args.no_colour and sys.stdout.isatty()
+        )
+    print(output)
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(render_trend_json(report))
+        if not args.quiet:
+            print(f"\nJSON report written to {args.output}")
+
+    return _EXIT[report.status]
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stickdrift",
@@ -154,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser("test", help="run a drift test and print a report")
     p_test.add_argument("-i", "--index", type=int, default=0,
                         help="controller index from 'list' (default: 0)")
-    p_test.add_argument("-d", "--duration", type=float, default=5.0,
-                        help="recording length in seconds (default: 5)")
+    p_test.add_argument("-d", "--duration", type=float, default=15.0,
+                        help="recording length in seconds (default: 15)")
     p_test.add_argument("-r", "--rate", type=float, default=100.0,
                         help="sample rate in Hz (default: 100)")
     p_test.add_argument("--countdown", type=int, default=3,
@@ -184,10 +290,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("--creep-fail", type=float, default=0.050)
     p_test.set_defaults(func=cmd_test)
 
+    p_mon = sub.add_parser(
+        "monitor",
+        help="watch for drift that develops over minutes (thermal / wander)",
+    )
+    p_mon.add_argument("-i", "--index", type=int, default=0,
+                       help="controller index from 'list' (default: 0)")
+    p_mon.add_argument("-d", "--duration", type=float, default=120.0,
+                       help="total monitoring time in seconds (default: 120)")
+    p_mon.add_argument("-w", "--window", type=float, default=15.0,
+                       help="window length in seconds (default: 15)")
+    p_mon.add_argument("-r", "--rate", type=float, default=50.0,
+                       help="sample rate in Hz (default: 50)")
+    p_mon.add_argument("--labels", type=str, default=None,
+                       help="comma-separated axis labels")
+    p_mon.add_argument("--non-centering", type=str, default=None,
+                       help="comma-separated axis indices to skip the centre check")
+    p_mon.add_argument("--json", action="store_true", help="print JSON instead of text")
+    p_mon.add_argument("-o", "--output", type=str, default=None,
+                       help="also write a JSON report to this file")
+    p_mon.add_argument("--demo", action="store_true",
+                       help="run against a simulated warming-up controller")
+    p_mon.add_argument("--seed", type=int, default=0, help="RNG seed for --demo")
+    p_mon.add_argument("--quiet", action="store_true", help="suppress live output")
+    p_mon.add_argument("--no-colour", action="store_true", help="disable coloured output")
+    p_mon.add_argument("--drift-rate-warn", type=float, default=0.010,
+                       help="warn threshold for drift in units/minute (default: 0.010)")
+    p_mon.add_argument("--drift-rate-fail", type=float, default=0.030,
+                       help="fail threshold for drift in units/minute (default: 0.030)")
+    p_mon.set_defaults(func=cmd_monitor)
+
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # Prefer UTF-8 so unicode gauges render; harmless if unsupported.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (ValueError, OSError):
+                pass
+
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

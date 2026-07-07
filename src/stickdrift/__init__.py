@@ -18,17 +18,26 @@ from .acquisition import (
     Recording,
     SyntheticBackend,
     record,
+    record_monitor,
 )
 from .analysis import (
     AxisResult,
     AxisStatistics,
+    AxisTrend,
     DriftReport,
     DriftThresholds,
     Status,
+    TrendReport,
     analyze,
     analyze_axis,
+    analyze_trend,
 )
-from .report import render_json, render_text
+from .report import (
+    render_json,
+    render_text,
+    render_trend_json,
+    render_trend_text,
+)
 
 __version__ = "1.0.0"
 
@@ -40,14 +49,20 @@ __all__ = [
     "Recording",
     "SyntheticBackend",
     "record",
+    "record_monitor",
     "AxisResult",
     "AxisStatistics",
+    "AxisTrend",
     "DriftReport",
     "DriftThresholds",
     "Status",
+    "TrendReport",
     "analyze",
     "analyze_axis",
+    "analyze_trend",
     "render_json",
     "render_text",
+    "render_trend_json",
+    "render_trend_text",
     "__version__",
 ]

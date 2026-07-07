@@ -47,6 +47,9 @@ class DriftThresholds:
     noise_fail: float = 0.030
     creep_warn: float = 0.020
     creep_fail: float = 0.050
+    # Long-run drift measured as change in the resting value, in units/minute.
+    drift_rate_warn: float = 0.010
+    drift_rate_fail: float = 0.030
     # Axes whose resting centre should not be checked (e.g. throttle).
     non_centering: Set[int] = field(default_factory=set)
 
@@ -283,6 +286,214 @@ def analyze(recording, thresholds: Optional[DriftThresholds] = None,
         guid=recording.info.guid,
         duration=recording.duration,
         rate=recording.rate,
+        thresholds=thresholds,
+        axes=results,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Long-run trend analysis
+#
+# The single-shot report above answers "is the stick off-centre and noisy right
+# now?". It cannot see drift that *develops* over minutes - thermal drift as the
+# electronics warm up, or a worn gimbal that slowly wanders. For that we slice a
+# long recording into fixed windows, track how each axis' resting value moves
+# from window to window, and fit a drift rate in units per minute.
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class AxisTrend:
+    """How one axis' resting value evolves across the recording windows."""
+
+    label: str
+    index: int
+    window_times: List[float]   # centre time of each window, seconds
+    window_means: List[float]   # resting value in each window
+    window_stds: List[float]    # in-window noise
+    drift_rate: float           # units per minute (least-squares slope)
+    developed_drift: float      # last window mean minus first window mean
+    mean_noise: float           # average in-window std
+    status: Status
+    reasons: List[str]
+
+    def to_dict(self) -> dict:
+        return {
+            "label": self.label,
+            "index": self.index,
+            "status": self.status.value,
+            "drift_rate_per_min": self.drift_rate,
+            "developed_drift": self.developed_drift,
+            "mean_noise": self.mean_noise,
+            "reasons": self.reasons,
+            "windows": [
+                {"t": t, "mean": m, "std": s}
+                for t, m, s in zip(
+                    self.window_times, self.window_means, self.window_stds
+                )
+            ],
+        }
+
+
+@dataclass
+class TrendReport:
+    """Aggregated long-run drift result across every axis."""
+
+    controller: str
+    guid: str
+    duration: float
+    rate: float
+    window_seconds: float
+    thresholds: DriftThresholds
+    axes: List[AxisTrend]
+
+    @property
+    def status(self) -> Status:
+        worst = Status.OK
+        for axis in self.axes:
+            if axis.status.rank > worst.rank:
+                worst = axis.status
+        return worst
+
+    def to_dict(self) -> dict:
+        return {
+            "controller": self.controller,
+            "guid": self.guid,
+            "duration_s": self.duration,
+            "sample_rate_hz": self.rate,
+            "window_seconds": self.window_seconds,
+            "overall_status": self.status.value,
+            "thresholds": {
+                "drift_rate_warn": self.thresholds.drift_rate_warn,
+                "drift_rate_fail": self.thresholds.drift_rate_fail,
+                "non_centering": sorted(self.thresholds.non_centering),
+            },
+            "axes": [axis.to_dict() for axis in self.axes],
+        }
+
+
+def _window_edges(times: Sequence[float], window_seconds: float) -> List[range]:
+    """Group sample indices into consecutive time windows.
+
+    Returns a list of ``range`` objects, one per window that actually contains
+    samples, so short trailing gaps do not create empty windows.
+    """
+
+    if window_seconds <= 0:
+        raise ValueError("window_seconds must be positive")
+
+    groups: List[range] = []
+    start_idx = 0
+    n = len(times)
+    origin = times[0] if times else 0.0
+    edge = origin + window_seconds
+    for i in range(n):
+        if times[i] >= edge:
+            if i > start_idx:
+                groups.append(range(start_idx, i))
+            start_idx = i
+            # advance the edge past the current sample (handles long gaps)
+            while times[i] >= edge:
+                edge += window_seconds
+    if n > start_idx:
+        groups.append(range(start_idx, n))
+    return groups
+
+
+def analyze_axis_trend(
+    index: int,
+    label: str,
+    times: Sequence[float],
+    values: Sequence[float],
+    windows: Sequence[range],
+    thresholds: DriftThresholds,
+) -> AxisTrend:
+    """Build the per-window trend for one axis and classify its drift rate."""
+
+    w_times: List[float] = []
+    w_means: List[float] = []
+    w_stds: List[float] = []
+    for w in windows:
+        seg_t = [times[i] for i in w]
+        seg_v = [values[i] for i in w]
+        m = _mean(seg_v)
+        w_times.append(_mean(seg_t))
+        w_means.append(m)
+        w_stds.append(_std(seg_v, m))
+
+    # Drift rate: slope of window means against time, expressed per minute.
+    slope_per_s = _linfit_slope(w_times, w_means)
+    drift_rate = slope_per_s * 60.0
+    developed = w_means[-1] - w_means[0] if len(w_means) >= 2 else 0.0
+    mean_noise = _mean(w_stds) if w_stds else 0.0
+
+    reasons: List[str] = []
+    status = Status.OK
+    rate_mag = abs(drift_rate)
+    if rate_mag >= thresholds.drift_rate_fail:
+        status = Status.FAIL
+        reasons.append(
+            f"drift rate {drift_rate:+.4f}/min exceeds fail limit"
+        )
+    elif rate_mag >= thresholds.drift_rate_warn:
+        status = Status.WARN
+        reasons.append(
+            f"drift rate {drift_rate:+.4f}/min exceeds warn limit"
+        )
+    else:
+        reasons.append("stable over time")
+
+    return AxisTrend(
+        label=label,
+        index=index,
+        window_times=w_times,
+        window_means=w_means,
+        window_stds=w_stds,
+        drift_rate=drift_rate,
+        developed_drift=developed,
+        mean_noise=mean_noise,
+        status=status,
+        reasons=reasons,
+    )
+
+
+def analyze_trend(
+    recording,
+    window_seconds: float = 15.0,
+    thresholds: Optional[DriftThresholds] = None,
+    labels: Optional[Sequence[str]] = None,
+) -> TrendReport:
+    """Analyse how drift develops over a long recording, window by window."""
+
+    thresholds = thresholds or DriftThresholds()
+    windows = _window_edges(recording.times, window_seconds)
+    if len(windows) < 2:
+        raise ValueError(
+            "need at least two full windows to measure a trend; increase the "
+            "duration or lower --window"
+        )
+
+    n_axes = recording.info.num_axes
+    results: List[AxisTrend] = []
+    for i in range(n_axes):
+        if labels and i < len(labels):
+            label = labels[i]
+        elif i < len(DEFAULT_LABELS):
+            label = DEFAULT_LABELS[i]
+        else:
+            label = f"Axis {i}"
+        results.append(
+            analyze_axis_trend(
+                i, label, recording.times, recording.axis(i), windows, thresholds
+            )
+        )
+
+    return TrendReport(
+        controller=recording.info.name,
+        guid=recording.info.guid,
+        duration=recording.duration,
+        rate=recording.rate,
+        window_seconds=window_seconds,
         thresholds=thresholds,
         axes=results,
     )
